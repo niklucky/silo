@@ -8,6 +8,13 @@ const inTauri = "__TAURI_INTERNALS__" in window;
 // macOS draws the traffic lights over the content (titleBarStyle: Overlay).
 if (inTauri && navigator.userAgent.includes("Mac")) document.documentElement.dataset.titlebar = "overlay";
 
+// Keep a file dropped outside the editor from navigating the webview.
+if (inTauri) {
+  window.addEventListener("drop", (event) => {
+    if (event.dataTransfer?.types.includes("Files")) event.preventDefault();
+  });
+}
+
 /** Website GETs for favicons, made by the Rust host: the webview cannot read other origins. */
 const fetchSite: SiteFetcher = async (url, limit) => {
   const response = await commands.fetchSite(url, limit);
