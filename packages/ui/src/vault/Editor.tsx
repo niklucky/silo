@@ -1,7 +1,7 @@
-import { createContext, type KeyboardEvent as ReactKeyboardEvent, useCallback, useContext, useEffect, useRef, useState } from "react";
+import { createContext, type DragEvent, type KeyboardEvent as ReactKeyboardEvent, useCallback, useContext, useEffect, useRef, useState } from "react";
 import { encodeBase64, formatBytes, parseDotenv, toDotenv } from "../format";
 import { Icon } from "../icons";
-import { emptyBody, KIND_LABEL, type SecretBody, type SecretKind, type SecretView } from "../protocol";
+import { emptyBody, KIND_LABEL, type FileBody, type SecretBody, type SecretKind, type SecretView } from "../protocol";
 
 export interface Draft {
   title: string;
@@ -38,7 +38,7 @@ interface Props {
 
 /**
  * Fields tell the editor what stops the draft from being saved as shown: a
- * half-typed date, a line that is not KEY=value, a file still being read.
+ * half-typed date or a line that is not KEY=value.
  * Save then explains instead of storing something other than what is on screen.
  */
 type Report = (field: string, problem: string | null) => void;
@@ -69,7 +69,50 @@ export function Editor({ kind, initial, isNew, folders, save, cancel }: Props) {
   const inFlight = useRef(false);
   const [error, setError] = useState<string | null>(null);
   const titleRef = useRef<HTMLInputElement>(null);
+  const { body, urls, basicAuth } = draft;
+  const isFile = "file" in body;
+  const [fileDragOver, setFileDragOver] = useState(false);
+  const [reading, setReading] = useState<string | null>(null);
+  const [fileError, setFileError] = useState<string | null>(null);
+  // Only the latest pick may land; an earlier, slower read is dropped.
+  const latestPick = useRef(0);
   const set: SetDraft = (patch) => setDraft((d) => ({ ...d, ...(typeof patch === "function" ? patch(d) : patch) }));
+
+  async function takeFile(file: File | undefined) {
+    if (!file || inFlight.current) return;
+    const pick = ++latestPick.current;
+    setReading(file.name);
+    setFileError(null);
+    try {
+      const data = encodeBase64(new Uint8Array(await file.arrayBuffer()));
+      if (pick === latestPick.current) {
+        set((d) => ({ body: { file: { name: file.name, mime: file.type || null, data } }, title: d.title || file.name }));
+      }
+    } catch (err) {
+      if (pick === latestPick.current) setFileError(`Could not read ${file.name}: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      if (pick === latestPick.current) setReading(null);
+    }
+  }
+
+  function dragOverFile(e: DragEvent) {
+    if (!e.dataTransfer.types.includes("Files")) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = inFlight.current ? "none" : "copy";
+    setFileDragOver(!inFlight.current);
+  }
+
+  function leaveFileDropzone(e: DragEvent) {
+    if (e.relatedTarget instanceof Node && e.currentTarget.contains(e.relatedTarget)) return;
+    setFileDragOver(false);
+  }
+
+  function dropFile(e: DragEvent) {
+    if (!e.dataTransfer.types.includes("Files")) return;
+    e.preventDefault();
+    setFileDragOver(false);
+    void takeFile(e.dataTransfer.files[0]);
+  }
 
   useEffect(() => {
     if (isNew) titleRef.current?.focus();
@@ -77,7 +120,7 @@ export function Editor({ kind, initial, isNew, folders, save, cancel }: Props) {
 
   async function submit() {
     if (inFlight.current) return;
-    const problem = Object.values(problems)[0];
+    const problem = reading ? `Still reading ${reading}…` : fileError ?? Object.values(problems)[0];
     if (problem) {
       setError(problem);
       return;
@@ -114,7 +157,12 @@ export function Editor({ kind, initial, isNew, folders, save, cancel }: Props) {
   });
 
   return (
-    <article className="detail editing">
+    <article
+      className={`detail editing${fileDragOver ? " file-drag-over" : ""}`}
+      onDragOver={isFile ? dragOverFile : undefined}
+      onDragLeave={isFile ? leaveFileDropzone : undefined}
+      onDrop={isFile ? dropFile : undefined}
+    >
       <header className="detail-head" data-tauri-drag-region>
         <div className="detail-titles">
           <div className="eyebrow">{isNew ? `New ${KIND_LABEL[kind].toLowerCase()}` : `Editing ${KIND_LABEL[kind].toLowerCase()}`}</div>
@@ -154,7 +202,11 @@ export function Editor({ kind, initial, isNew, folders, save, cancel }: Props) {
         </div>
 
         <Problems.Provider value={report}>
-          <BodyEditor draft={draft} set={set} />
+          {isFile ? (
+            <FilePicker file={body.file} reading={reading} error={fileError} disabled={saving} onPick={takeFile} />
+          ) : (
+            <BodyEditor body={body} urls={urls} basicAuth={basicAuth} set={set} />
+          )}
         </Problems.Provider>
       </div>
     </article>
@@ -164,8 +216,7 @@ export function Editor({ kind, initial, isNew, folders, save, cancel }: Props) {
 /** A patch, or a function of the latest draft for changes that land later (a file read). */
 type SetDraft = (patch: Partial<Draft> | ((draft: Draft) => Partial<Draft>)) => void;
 
-function BodyEditor({ draft, set }: { draft: Draft; set: SetDraft }) {
-  const { body } = draft;
+function BodyEditor({ body, urls, basicAuth, set }: { body: Exclude<SecretBody, { file: FileBody }>; urls: string[]; basicAuth: boolean; set: SetDraft }) {
   if ("login" in body) {
     const login = body.login;
     const put = (patch: Partial<typeof login>) => set({ body: { login: { ...login, ...patch } } });
@@ -179,16 +230,16 @@ function BodyEditor({ draft, set }: { draft: Draft; set: SetDraft }) {
         <label className="form-field">
           <span>Websites, one per line</span>
           <textarea
-            rows={Math.max(2, draft.urls.length + 1)}
+            rows={Math.max(2, urls.length + 1)}
             className="mono"
-            value={draft.urls.join("\n")}
+            value={urls.join("\n")}
             placeholder="https://example.com or https://*.staging.example.com"
             onChange={(e) => set({ urls: e.target.value.split("\n") })}
-            onBlur={() => set({ urls: draft.urls.map((u) => u.trim()).filter(Boolean) })}
+            onBlur={() => set({ urls: urls.map((u) => u.trim()).filter(Boolean) })}
           />
         </label>
         <label className="check">
-          <input type="checkbox" checked={draft.basicAuth} onChange={(e) => set({ basicAuth: e.target.checked })} />
+          <input type="checkbox" checked={basicAuth} onChange={(e) => set({ basicAuth: e.target.checked })} />
           Answer HTTP Basic Auth on these websites
         </label>
         <TextArea label="Notes" value={login.notes} onChange={(notes) => put({ notes })} />
@@ -211,7 +262,6 @@ function BodyEditor({ draft, set }: { draft: Draft; set: SetDraft }) {
     );
   }
   if ("env_set" in body) return <EnvEditor vars={body.env_set.vars} onChange={(vars) => set({ body: { env_set: { vars } } })} />;
-  if ("file" in body) return <FileEditor file={body.file} onChange={(file) => set((d) => ({ body: { file }, title: d.title || file.name }))} />;
   return <TextArea label="Text" value={body.note.text} rows={14} onChange={(text) => set({ body: { note: { text } } })} />;
 }
 
@@ -426,62 +476,50 @@ function EnvEditor({ vars, onChange }: { vars: { key: string; value: string }[];
   );
 }
 
-function FileEditor({ file, onChange }: { file: { name: string; mime: string | null; data: string }; onChange: (file: { name: string; mime: string | null; data: string }) => void }) {
-  const [over, setOver] = useState(false);
+function FilePicker({
+  file,
+  reading,
+  error,
+  disabled,
+  onPick,
+}: {
+  file: FileBody;
+  reading: string | null;
+  error: string | null;
+  disabled: boolean;
+  onPick: (file: File | undefined) => void;
+}) {
   const input = useRef<HTMLInputElement>(null);
-  const size = file.data ? Math.floor((file.data.length * 3) / 4) : 0;
-  const [reading, setReading] = useState<string | null>(null);
-  const [failed, setFailed] = useState<string | null>(null);
-  // Only the latest pick may land; an earlier, slower read is dropped.
-  const latest = useRef(0);
-  useProblem("file", reading ? `Still reading ${reading}…` : failed);
-
-  async function take(f: File | undefined) {
-    if (!f) return;
-    const pick = ++latest.current;
-    setReading(f.name);
-    setFailed(null);
-    try {
-      const data = encodeBase64(new Uint8Array(await f.arrayBuffer()));
-      if (pick === latest.current) onChange({ name: f.name, mime: f.type || null, data });
-    } catch (err) {
-      if (pick === latest.current) setFailed(`Could not read ${f.name}: ${err instanceof Error ? err.message : String(err)}`);
-    } finally {
-      if (pick === latest.current) setReading(null);
-    }
-  }
+  const size = Math.floor((file.data.replace(/=+$/, "").length * 3) / 4);
 
   return (
-    <div
-      className={`drop${over ? " over" : ""}`}
-      onDragOver={(e) => {
-        e.preventDefault();
-        setOver(true);
-      }}
-      onDragLeave={() => setOver(false)}
-      onDrop={(e) => {
-        e.preventDefault();
-        setOver(false);
-        void take(e.dataTransfer.files[0]);
-      }}
-      onClick={() => input.current?.click()}
-    >
-      <Icon name="upload" size={20} />
-      {reading ? (
-        <span>Reading {reading}…</span>
-      ) : failed ? (
-        <span className="warn">{failed}</span>
-      ) : file.data ? (
-        <span>
-          <strong>{file.name}</strong> · {formatBytes(size)}
-          <br />
-          <span className="muted">Drop or click to replace</span>
-        </span>
-      ) : (
-        <span>Drop a file here or click to choose</span>
-      )}
-      <input ref={input} type="file" hidden onChange={(e) => void take(e.target.files?.[0])} />
-    </div>
+    <>
+      <button className="drop" type="button" disabled={disabled} onClick={() => input.current?.click()}>
+        <Icon name="upload" size={20} />
+        {reading ? (
+          <span>Reading {reading}…</span>
+        ) : error ? (
+          <span className="warn">{error}</span>
+        ) : file.name ? (
+          <span>
+            <strong>{file.name}</strong> · {formatBytes(size)}
+            <br />
+            <span className="muted">Drop or click to replace</span>
+          </span>
+        ) : (
+          <span>Drop a file anywhere in this pane or click to choose</span>
+        )}
+      </button>
+      <input
+        ref={input}
+        type="file"
+        hidden
+        onChange={(e) => {
+          onPick(e.currentTarget.files?.[0]);
+          e.currentTarget.value = "";
+        }}
+      />
+    </>
   );
 }
 
